@@ -136,7 +136,7 @@ Routing is sticky because of two constraints:
 
 So the proxy:
 
-- **Pins resources.** When a `POST` creates something with an `id`, or a Messages response returns a `container.id`, the id is pinned to that key. Any later request with that id in its path or JSON body goes to the same key. If that key has since been removed, the request gets a clear 404.
+- **Pins resources.** When a `POST` creates something with an `id`, or a Messages response returns a `container.id`, the id is pinned to that key. Any later request with that id in its path or JSON body goes to the same key. If that key has since been removed, the request gets a clear 404; if it is disabled, a 403 until you enable it again. A pin is forgotten after `routing.pin_retention_days` (default 90) without any request using it.
 - **Uses the key whose monthly budget resets soonest first** (`routing.prefer_soonest_reset`, on by default). Credit left on a key when its budget resets is lost, so the key with the fewest days left gets the traffic until it runs out or is benched, then the next one. Keys with no reset assumed or set yet come after all the others. See [Monthly budgets](#monthly-budgets). With every key at the same place in line (or the option off), the next rule decides.
 - **Hashes everything else onto available keys** with rendezvous hashing, set by `routing.affinity`:
   - `conversation` (default): model + tools + system + first message. Each conversation stays on one key, and different conversations spread across the pool.
@@ -151,7 +151,7 @@ So the proxy:
   - **The cost of each move:** the first turn on the new key is a prompt-cache miss, unless the new key is in the same workspace, because caches don't cross workspaces.
 - **Lets you override per request:**
   - `x-proxy-affinity: <anything>` sets the sticky routing key.
-  - `x-proxy-key: <key name>` forces a specific upstream key. Use it for listings like `GET /v1/files`, which only show one organization's resources.
+  - `x-proxy-key: <key name>` forces a specific upstream key (an unknown or disabled one gets a 400). Use it for listings like `GET /v1/files`, which only show one organization's resources.
 
 ### Failover and cooldowns
 
@@ -208,7 +208,7 @@ Response bodies are never modified. Clients can see the cost in two ways:
 | Non-streaming Messages | `x-proxy-cost-usd` response header |
 | Anything, including streams and batches | `x-proxy-request-id` header → `GET /proxy/requests/{id}` (a client can read its own rows; usage-summary totals are at `GET /proxy/usage`) |
 
-A stream's headers are sent before its usage is known, so a stream's cost is only available through the lookup, once the stream has finished. Batch items are metered at the 50% batch rate when their results are downloaded, once per item.
+A stream's headers are sent before its usage is known, so a stream's cost is only available through the lookup, once the stream has finished. Batch items are metered at the 50% batch rate when their results are downloaded, once per item. Looking up a results download shows the total of the items it metered; downloading the same results again meters nothing new.
 
 If a client disconnects mid-stream, the tokens billed so far are still recorded.
 
@@ -319,7 +319,7 @@ The UI uses these endpoints. They require `x-api-key: <admin token>`.
 | `PUT /proxy/admin/headers` `{"mode", "keep", "drop", "drop_betas"}` | Save header rules (applied immediately, stored in the database) |
 | `DELETE /proxy/admin/headers` | Forget the saved rules and go back to the config file |
 | `GET /proxy/usage?group_by=key\|client\|model\|day&since=<unix>` | Token, error and cost totals. Clients see their own. Add `split=key\|client\|model` for a second grouping (e.g. per day per model) and `tz_offset_min=<minutes east of UTC>` to bucket days in local time. |
-| `GET /proxy/requests/{id}` | One request. Clients see their own. |
+| `GET /proxy/requests/{id}` | One request. Clients see their own. For a batch results download, `cost_usd` and `usage` total the result items it metered, with their count in `batch_items`. |
 | `GET /proxy/me` | The calling client's spend and budget |
 
 ## Config file

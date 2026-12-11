@@ -85,7 +85,8 @@ enum Op {
 pub struct Loaded {
     pub keys: Vec<KeyRow>,
     pub clients: Vec<ClientRow>,
-    pub pins: HashMap<String, String>,
+    /// resource id -> (key name, last used).
+    pub pins: HashMap<String, (String, i64)>,
     pub key_spend: HashMap<String, f64>,
     pub client_spend: HashMap<String, f64>,
     pub open_periods: HashMap<String, OpenPeriod>,
@@ -238,10 +239,10 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut pins = HashMap::new();
-        let mut st = c.prepare("SELECT resource_id, key_name FROM pins")?;
-        for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (k, v) = r?;
-            pins.insert(k, v);
+        let mut st = c.prepare("SELECT resource_id, key_name, ts_ms FROM pins")?;
+        for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))? {
+            let (id, key, ts) = r?;
+            pins.insert(id, (key, ts));
         }
         let sums = |sql: &str| -> Result<HashMap<String, f64>> {
             let mut m = HashMap::new();
@@ -479,9 +480,39 @@ impl Store {
             "SELECT request_id, ts_ms, client, key_name, method, path, model, status, streamed,
                     input_tokens, output_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
                     web_search_requests, fast, us_geo, cost_usd, upstream_request_id, attempts, error
-             FROM requests WHERE request_id = ?1 ORDER BY id LIMIT 1",
+             FROM requests WHERE request_id = ?1 AND batch_item IS NULL ORDER BY id LIMIT 1",
         )?;
-        Ok(st.query_row(params![request_id], request_json).optional()?)
+        let Some(mut row) = st.query_row(params![request_id], request_json).optional()? else { return Ok(None) };
+        // A batch results download is logged as this row plus one row per result item it
+        // metered. Report the items' totals here.
+        let (items, unpriced, cost, sums): (i64, i64, Option<f64>, [i64; 6]) = c.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(cost_usd IS NULL), 0), ROUND(SUM(cost_usd), 6),
+                    COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0),
+                    COALESCE(SUM(cache_write_5m_tokens), 0), COALESCE(SUM(cache_write_1h_tokens), 0),
+                    COALESCE(SUM(web_search_requests), 0)
+             FROM requests WHERE request_id = ?1 AND batch_item IS NOT NULL",
+            params![request_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, [r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?])),
+        )?;
+        if items > 0 {
+            for (field, v) in [
+                "input_tokens",
+                "output_tokens",
+                "cache_read_input_tokens",
+                "cache_write_5m_input_tokens",
+                "cache_write_1h_input_tokens",
+                "web_search_requests",
+            ]
+            .into_iter()
+            .zip(sums)
+            {
+                row["usage"][field] = json!(v);
+            }
+            row["cost_usd"] = json!(cost);
+            row["batch_items"] = json!(items);
+            row["unpriced_batch_items"] = json!(unpriced);
+        }
+        Ok(Some(row))
     }
 
     /// Most recent requests, newest first.
@@ -644,7 +675,7 @@ fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<Op>, on_insert: OnInsert
                     Op::Pin(id, key, ts) => {
                         tx.execute(
                             "INSERT INTO pins (resource_id, key_name, ts_ms) VALUES (?1, ?2, ?3)
-                             ON CONFLICT(resource_id) DO UPDATE SET key_name = excluded.key_name",
+                             ON CONFLICT(resource_id) DO UPDATE SET key_name = excluded.key_name, ts_ms = excluded.ts_ms",
                             params![id, key, ts],
                         )?;
                     }
@@ -709,5 +740,47 @@ fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<Op>, on_insert: OnInsert
             }
             Err(e) => tracing::error!("database write failed: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn pins_still_in_use_outlive_the_retention_period() {
+        let dir = std::env::temp_dir().join(format!("ckr-store-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.db");
+        let db = db.to_str().unwrap();
+        let day = 86_400_000;
+        let age_pins = |days: i64| {
+            let s = Store::open(db).unwrap();
+            s.read.lock().execute("UPDATE pins SET ts_ms = ts_ms - ?1", params![days * day]).unwrap();
+        };
+        {
+            let s = Store::open(db).unwrap();
+            s.start_writer(Box::new(|_| {})).unwrap();
+            s.save_pin("file_used".into(), "k".into());
+            s.save_pin("file_idle".into(), "k".into());
+            s.shutdown();
+        }
+        age_pins(80);
+        {
+            // Restart 80 days in: both pins are kept, and one of them gets used.
+            let s = Arc::new(Store::open(db).unwrap());
+            let cfg: crate::config::Config = toml::from_str("").unwrap();
+            let pool = crate::pool::Pool::new(&cfg, vec![], vec![], s.clone()).unwrap();
+            s.start_writer(Box::new(|_| {})).unwrap();
+            assert_eq!(pool.pinned("file_used").as_deref(), Some("k"));
+            s.shutdown();
+        }
+        age_pins(20);
+        // 100 days after both were created: only the unused one is forgotten.
+        let pins = Store::open(db).unwrap().load(90).unwrap().pins;
+        assert!(pins.contains_key("file_used"), "{pins:?}");
+        assert!(!pins.contains_key("file_idle"), "{pins:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

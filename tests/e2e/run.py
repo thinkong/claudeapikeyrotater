@@ -316,6 +316,12 @@ def run_tests():
         admin("PATCH", f"/keys/{n}", {"enabled": False})
     ok = all(post_msg(msg_body(f"d {i}")).headers.get("x-proxy-upstream-key") == "b" for i in range(6))
     check(ok and keys()["a"]["state"] == "disabled", "disabled keys get no traffic")
+    r = post_msg(msg_body("forced"), {"x-proxy-key": "a"})
+    check(r.status_code == 400 and "disabled" in r.json()["error"]["message"], "x-proxy-key can't force a disabled key")
+    r = post_msg(msg_body("forced"), {"x-proxy-key": "nope"})
+    check(r.status_code == 400 and "not in the pool" in r.json()["error"]["message"], "x-proxy-key naming an unknown key -> 400")
+    r = admin("POST", "/keys", {"name": "bad", "key": "sk-bad\nkey"})
+    check(r.status_code == 400 and "bad" not in keys(), "a key that can't be sent in a header is refused")
     for n in ["a", "a2", "c"]:
         admin("PATCH", f"/keys/{n}", {"enabled": True})
     mock_config(auth=["sk-c"])
@@ -345,17 +351,27 @@ def run_tests():
     check(r.status_code == 200 and keys()[owner]["state"] == "out_of_credits", "pinned download works but does not lift the credit cooldown")
     mock_config()
     refresh_all()
+    admin("PATCH", f"/keys/{owner}", {"enabled": False})
+    r = httpx.get(PROXY + f"/v1/files/{fid}/content", headers={"x-api-key": CLIENT})
+    check(r.status_code == 403 and "disabled" in r.json()["error"]["message"], "resources of a disabled key are refused, not served")
+    admin("PATCH", f"/keys/{owner}", {"enabled": True})
 
     print("batches")
     r = httpx.post(PROXY + "/v1/messages/batches", json={"requests": [{"custom_id": "a", "params": msg_body()}, {"custom_id": "b", "params": msg_body("x")}]}, headers={"x-api-key": CLIENT})
     bid = r.json()["id"]
     before = me()["spend_usd"]
+    rids = []
     for _ in range(2):
         r = httpx.get(PROXY + f"/v1/messages/batches/{bid}/results", headers={"x-api-key": CLIENT})
         lines = [json.loads(l) for l in r.text.splitlines() if l]
+        rids.append(r.headers["x-proxy-request-id"])
     check(r.status_code == 200 and "proxy_cost" not in r.text and len(lines) == 2, "batch results untouched")
     time.sleep(0.3)
     check(abs(me()["spend_usd"] - before - 0.0013) < 1e-9, "batch item metered at 50%, once despite two downloads")
+    first = httpx.get(PROXY + f"/proxy/requests/{rids[0]}", headers={"x-api-key": CLIENT}).json()
+    again = httpx.get(PROXY + f"/proxy/requests/{rids[1]}", headers={"x-api-key": CLIENT}).json()
+    check(abs((first.get("cost_usd") or 0) - 0.0013) < 1e-9 and first.get("batch_items", 0) >= 1 and "batch_items" not in again,
+          f"request lookup reports the batch download's metered cost ({first.get('cost_usd')})")
     b = sdk.messages.batches.retrieve(bid)
     check(b.results_url.startswith(PROXY), f"results_url rewritten to proxy ({b.results_url})")
     results = list(sdk.messages.batches.results(bid))

@@ -305,6 +305,10 @@ pub async fn credit_checker(st: Arc<AppState>) {
 /// listing would succeed with an empty balance. Updates the key's state like real traffic.
 async fn check_key(st: &Arc<AppState>, name: &str) -> Value {
     let Some(key) = st.pool.get(name) else { return json!({"ok": false, "message": "unknown key"}) };
+    if axum::http::HeaderValue::from_str(&key.secret).is_err() {
+        st.pool.on_auth_failed(name, crate::pool::UNSENDABLE_SECRET);
+        return json!({"ok": false, "message": "The stored key contains characters that can't be sent in a header. Replace it."});
+    }
     let model = st.cfg.check_model.clone();
     let body = json!({"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}]});
     let sent = st

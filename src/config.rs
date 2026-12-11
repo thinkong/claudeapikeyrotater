@@ -197,7 +197,7 @@ pub struct RoutingCfg {
     /// Max silence between bytes from upstream. There is deliberately no total timeout:
     /// long streaming turns can run for many minutes.
     pub read_timeout_secs: u64,
-    /// Forget resource -> key pins (files, batches, agents...) older than this.
+    /// Forget resource -> key pins (files, batches, agents...) that no request has used for this many days.
     pub pin_retention_days: u64,
     /// Send traffic to the key whose monthly budget resets soonest (guessed from observed
     /// refills), so credit that would be lost at a reset gets used first. Keys whose reset
