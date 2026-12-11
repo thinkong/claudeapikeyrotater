@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use axum::response::{Html, IntoResponse, Redirect};
 use axum::routing::get;
 use axum::Router;
+use std::future::IntoFuture;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
@@ -77,8 +78,36 @@ fn healthcheck() -> i32 {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// How long in-flight requests get to finish after a shutdown signal. Below Docker's default
+/// 10-second stop timeout, so usage is flushed before the container is killed.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(8);
+
+/// Ctrl+C, or SIGTERM (what `docker stop` and most service managers send).
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!("cannot listen for SIGTERM: {e}");
+                std::future::pending::<()>().await
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
@@ -92,6 +121,18 @@ async fn main() -> Result<()> {
         }
         _ => {}
     }
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().context("starting the async runtime")?;
+    let result = rt.block_on(run(arg));
+    // Requests still running past the grace period are dropped here; streams record what was
+    // billed so far as they drop, so the store is flushed only after this.
+    rt.shutdown_timeout(Duration::from_secs(1));
+    let store = result?;
+    store.shutdown();
+    Ok(())
+}
+
+/// Run the proxy until a shutdown signal. Returns the store, still open, for a final flush.
+async fn run(arg: Option<String>) -> Result<Arc<store::Store>> {
     let path = arg.or_else(|| std::env::var("CKR_CONFIG").ok().filter(|v| !v.is_empty()));
     let cfg = config::Config::load(path.as_deref())?;
     let seed_keys = cfg.seed_keys()?;
@@ -140,12 +181,25 @@ async fn main() -> Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&listen).await.with_context(|| format!("binding {listen}"))?;
     tracing::info!("listening on http://{listen}  (web UI: http://{listen}/ui)");
-    axum::serve(listener, app)
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, app)
         .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("shutting down");
+            let _ = stopped.await;
         })
-        .await?;
-    store.shutdown();
-    Ok(())
+        .into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        r = &mut server => {
+            r.context("serving")?;
+            return Ok(store);
+        }
+        _ = shutdown_signal() => {}
+    }
+    tracing::info!("shutting down; waiting up to {}s for in-flight requests", SHUTDOWN_GRACE.as_secs());
+    let _ = stop.send(());
+    match tokio::time::timeout(SHUTDOWN_GRACE, &mut server).await {
+        Ok(r) => r.context("serving")?,
+        Err(_) => tracing::warn!("requests still running after {}s; closing them", SHUTDOWN_GRACE.as_secs()),
+    }
+    Ok(store)
 }

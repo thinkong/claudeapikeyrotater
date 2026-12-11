@@ -2,7 +2,7 @@
 //! forwards the request (failing over between keys when that is safe), and meters cost.
 
 use crate::config::{pattern_matches, Affinity, HeadersCfg};
-use crate::pool::{round6, ClientAuth, Picked, Unavailable};
+use crate::pool::{round6, ClientAuth, NotUsable, Picked, Unavailable, UNSENDABLE_SECRET};
 use crate::pricing::Usage;
 use crate::store::RequestRow;
 use crate::tee::{FrameHandler, Framing, Tee};
@@ -353,6 +353,32 @@ fn unavailable_response(u: &Unavailable) -> Response {
     resp
 }
 
+/// The key a request named (`x-proxy-key`) or its resource is pinned to can't be used.
+fn named_key_unusable(name: &str, forced: bool, why: NotUsable) -> Response {
+    match (forced, why) {
+        (true, NotUsable::Unknown) => api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &format!("x-proxy-key names upstream key {name}, which is not in the pool (proxy)."),
+        ),
+        (true, NotUsable::Disabled) => api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &format!("x-proxy-key names upstream key {name}, which is disabled (proxy)."),
+        ),
+        (false, NotUsable::Unknown) => api_error(
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            &format!("This resource belongs to upstream key {name}, which is no longer in the pool (proxy)."),
+        ),
+        (false, NotUsable::Disabled) => api_error(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            &format!("This resource belongs to upstream key {name}, which is disabled (proxy). Enable the key in the web UI to use it."),
+        ),
+    }
+}
+
 enum Body0 {
     Buffered(Bytes),
     Streaming(Option<Body>),
@@ -405,6 +431,7 @@ pub async fn handle(State(st): State<Arc<AppState>>, req: Request) -> Response {
 
     // ---- key selection
     let forced = parts.headers.get("x-proxy-key").and_then(|v| v.to_str().ok()).map(String::from);
+    let is_forced = forced.is_some();
     let pinned = forced
         .or_else(|| path.split('/').filter(|s| s.len() >= 8).find_map(|s| st.pool.pinned(s)))
         .or_else(|| if st.pool.has_pins() { json_body.as_ref().and_then(|v| find_pin_in_json(&st, v)) } else { None });
@@ -440,15 +467,9 @@ pub async fn handle(State(st): State<Arc<AppState>>, req: Request) -> Response {
     let (key_name, upstream) = loop {
         attempts += 1;
         let key: Picked = match &pinned {
-            Some(name) => match st.pool.get(name) {
-                Some(k) => k,
-                None => {
-                    return api_error(
-                        StatusCode::NOT_FOUND,
-                        "not_found_error",
-                        &format!("This resource belongs to upstream key {name}, which is no longer in the pool (proxy)."),
-                    )
-                }
+            Some(name) => match st.pool.get_for_request(name) {
+                Ok(k) => k,
+                Err(why) => return named_key_unusable(name, is_forced, why),
             },
             None => match st.pool.pick(&affinity, &excluded) {
                 Ok(k) => k,
@@ -472,7 +493,20 @@ pub async fn handle(State(st): State<Arc<AppState>>, req: Request) -> Response {
 
         let mut headers = base_headers.clone();
         let Ok(secret) = HeaderValue::from_str(&key.secret) else {
-            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &format!("upstream key {} contains invalid characters", key.name));
+            // Added before keys were validated, or seeded: bench it like a revoked key and move on.
+            st.pool.on_auth_failed(&key.name, UNSENDABLE_SECRET);
+            let mut resp = api_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &format!("upstream key {}: {UNSENDABLE_SECRET} (proxy)", key.name));
+            add_proxy_headers(resp.headers_mut(), &rid, Some(&key.name), attempts);
+            let mut r = row.clone();
+            r.status = 500;
+            r.error = Some(UNSENDABLE_SECRET.into());
+            if attempts < max_attempts as u32 {
+                excluded.push(key.name.clone());
+                last_error = Some((resp, r));
+                continue;
+            }
+            st.store.record_request(r);
+            return resp;
         };
         headers.insert(HeaderName::from_static("x-api-key"), secret);
         let req_body = match &mut body {

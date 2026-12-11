@@ -5,7 +5,7 @@ use crate::budget::{self, Refill, ResetGuess};
 use crate::config::{Config, Cooldowns, SeedClient, SeedKey};
 use crate::now_ms;
 use crate::store::{ClientRow, KeyRow, OpenPeriod, RequestRow, Store};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -145,11 +145,21 @@ struct ClientInfo {
     row: ClientRow,
 }
 
+/// A resource pinned to the key that created it. `touched_ms` is when it was last used, so
+/// `pin_retention_days` only forgets pins nobody uses.
+struct PinInfo {
+    key: String,
+    touched_ms: i64,
+}
+
+/// A pin's stored last-use time is refreshed at most this often.
+const PIN_TOUCH_EVERY_MS: i64 = 86_400_000;
+
 struct Inner {
     keys: BTreeMap<String, KeyInfo>,
     clients: BTreeMap<String, ClientInfo>,
     by_hash: HashMap<String, String>,
-    pins: HashMap<String, String>,
+    pins: HashMap<String, PinInfo>,
     client_spend: HashMap<String, f64>,
     /// Keys with a background credit check in flight.
     checking: HashSet<String>,
@@ -174,6 +184,13 @@ pub struct Unavailable {
     pub retry_after_secs: u64,
     pub all_out_of_credit: bool,
     pub no_keys: bool,
+}
+
+/// Why a key named by a pin or `x-proxy-key` can't serve a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotUsable {
+    Unknown,
+    Disabled,
 }
 
 /// An authenticated client.
@@ -203,6 +220,22 @@ pub fn hint(secret: &str) -> String {
     format!("…{tail}")
 }
 
+/// Why a stored key can't be sent: it has to fit in an `x-api-key` header.
+pub const UNSENDABLE_SECRET: &str =
+    "the stored API key contains characters that can't be sent in an HTTP header; replace it in the web UI";
+
+/// A new upstream API key must be non-empty visible ASCII, as API keys are: that also keeps it
+/// sendable in an `x-api-key` header, and catches a paste with a line break or a typographic character.
+pub fn validate_secret(secret: &str) -> Result<()> {
+    if secret.is_empty() {
+        bail!("the API key is empty");
+    }
+    if !secret.bytes().all(|b| b.is_ascii_graphic()) {
+        bail!("the API key can only contain visible ASCII characters: no spaces, line breaks or typographic characters");
+    }
+    Ok(())
+}
+
 pub fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
         bail!("names must be 1-64 characters: letters, digits, '-', '_' or '.'");
@@ -220,10 +253,13 @@ impl Pool {
         let mut key_rows = loaded.keys;
         for s in seed_keys {
             if known_keys.insert(s.name.clone()) {
+                // Checked only on import: a seed imported long ago may since have been replaced in the UI.
+                let secret = s.secret.trim().to_string();
+                validate_secret(&secret).with_context(|| format!("key {} in the config", s.name))?;
                 tracing::info!("importing key {} from config", s.name);
                 let row = KeyRow {
                     name: s.name,
-                    secret: s.secret,
+                    secret,
                     enabled: true,
                     created_ms: now,
                     balance_usd: s.balance_usd,
@@ -288,8 +324,9 @@ impl Pool {
             by_hash.insert(row.token_hash.clone(), row.name.clone());
             clients.insert(row.name.clone(), ClientInfo { row });
         }
+        let pins = loaded.pins.into_iter().map(|(id, (key, touched_ms))| (id, PinInfo { key, touched_ms })).collect();
         Ok(Pool {
-            inner: Mutex::new(Inner { keys, clients, by_hash, pins: loaded.pins, client_spend: loaded.client_spend, checking: HashSet::new() }),
+            inner: Mutex::new(Inner { keys, clients, by_hash, pins, client_spend: loaded.client_spend, checking: HashSet::new() }),
             store,
             cooldowns: cfg.cooldowns.clone(),
             prefer_soonest_reset: cfg.routing.prefer_soonest_reset,
@@ -345,13 +382,26 @@ impl Pool {
         }
     }
 
-    /// A specific key (pinned resource or `x-proxy-key`), regardless of cooldown.
+    /// A specific key for a credit check, enabled or not, regardless of cooldown.
     pub fn get(&self, name: &str) -> Option<Picked> {
+        self.named(name, false).ok()
+    }
+
+    /// The key a client request names (pinned resource or `x-proxy-key`), regardless of
+    /// cooldown. A disabled key serves no client traffic, named or not.
+    pub fn get_for_request(&self, name: &str) -> Result<Picked, NotUsable> {
+        self.named(name, true)
+    }
+
+    fn named(&self, name: &str, require_enabled: bool) -> Result<Picked, NotUsable> {
         let mut inner = self.inner.lock();
-        let k = inner.keys.get_mut(name)?;
+        let k = inner.keys.get_mut(name).ok_or(NotUsable::Unknown)?;
+        if require_enabled && !k.row.enabled {
+            return Err(NotUsable::Disabled);
+        }
         k.requests += 1;
         k.last_used_ms = now_ms();
-        Some(Picked { name: name.to_string(), secret: k.row.secret.clone() })
+        Ok(Picked { name: name.to_string(), secret: k.row.secret.clone() })
     }
 
     fn unavailable(inner: &Inner, exclude: &[String], now: i64) -> Unavailable {
@@ -375,8 +425,22 @@ impl Pool {
         Unavailable { retry_after_secs, all_out_of_credit: all_credit && !no_keys, no_keys }
     }
 
+    /// The key a resource is pinned to. A hit counts as a use, so a pin that is still in use
+    /// doesn't expire.
     pub fn pinned(&self, resource_id: &str) -> Option<String> {
-        self.inner.lock().pins.get(resource_id).cloned()
+        let now = now_ms();
+        let mut inner = self.inner.lock();
+        let p = inner.pins.get_mut(resource_id)?;
+        let key = p.key.clone();
+        let touch = now - p.touched_ms >= PIN_TOUCH_EVERY_MS;
+        if touch {
+            p.touched_ms = now;
+        }
+        drop(inner);
+        if touch {
+            self.store.save_pin(resource_id.to_string(), key.clone());
+        }
+        Some(key)
     }
 
     pub fn has_pins(&self) -> bool {
@@ -384,11 +448,14 @@ impl Pool {
     }
 
     pub fn pin(&self, resource_id: &str, key: &str) {
+        let now = now_ms();
         let mut inner = self.inner.lock();
-        if inner.pins.get(resource_id).map(String::as_str) == Some(key) {
-            return;
+        if let Some(p) = inner.pins.get(resource_id) {
+            if p.key == key && now - p.touched_ms < PIN_TOUCH_EVERY_MS {
+                return;
+            }
         }
-        inner.pins.insert(resource_id.to_string(), key.to_string());
+        inner.pins.insert(resource_id.to_string(), PinInfo { key: key.to_string(), touched_ms: now });
         drop(inner);
         self.store.save_pin(resource_id.to_string(), key.to_string());
     }
@@ -572,7 +639,8 @@ impl Pool {
             if k.period.as_ref().map_or(false, |p| row.ts_ms >= p.started_ms) {
                 k.period_spend += cost;
             }
-            if k.reset.is_some() && row.ts_ms >= k.cycle_start_ms {
+            // The reset in use, set by hand or guessed: the same one `spend_now` reads.
+            if k.anchor.is_some() && row.ts_ms >= k.cycle_start_ms {
                 k.cycle_spend += cost;
             }
         }
@@ -692,9 +760,7 @@ impl Pool {
     pub fn add_key(&self, name: &str, secret: &str, balance_usd: Option<f64>) -> Result<()> {
         validate_name(name)?;
         let secret = secret.trim();
-        if secret.is_empty() {
-            bail!("the API key is empty");
-        }
+        validate_secret(secret)?;
         let now = now_ms();
         let mut inner = self.inner.lock();
         if inner.keys.contains_key(name) {
@@ -727,9 +793,7 @@ impl Pool {
     pub fn edit_key(&self, name: &str, secret: Option<&str>, enabled: Option<bool>, balance_usd: Option<Option<f64>>) -> Result<()> {
         let mut inner = self.inner.lock();
         if let Some(s) = secret.map(str::trim) {
-            if s.is_empty() {
-                bail!("the API key is empty");
-            }
+            validate_secret(s)?;
             if inner.keys.values().any(|k| k.row.secret == s && k.row.name != name) {
                 bail!("this API key is already in the pool");
             }
@@ -1052,8 +1116,10 @@ output = 10.0
         }
         let (p, store) = pool(&dir);
         let (soon, late, unknown) = (key(&p, "soon"), key(&p, "late"), key(&p, "unknown"));
+        // The refill window's midpoint, a month later: 8 to 11 days from now, by month length.
         let next = soon["reset_guess"]["next_reset_ms"].as_i64().unwrap();
-        assert!((next - (now + 10 * day)).abs() < 2 * day, "{soon}");
+        assert_eq!(next, budget::cycle(now - 20 * day - 1_800_000, now).1, "{soon}");
+        assert!(next > now + 7 * day && next < now + 12 * day, "{soon}");
         assert_eq!(soon["reset_guess"]["uncertainty_hours"], 0.5);
         assert_eq!(soon["reset_order"], 1);
         assert_eq!(late["reset_order"], 2);
@@ -1127,8 +1193,10 @@ output = 10.0
             let (p, store) = pool(&dir);
             let q = key(&p, "q");
             assert_eq!(q["reset"]["source"], "assumed");
+            // A month after the refill 45 days ago: 14 to 17 days ago, by month length.
             let last = q["reset"]["last_reset_ms"].as_i64().unwrap();
-            assert!((last - (now - 15 * day)).abs() < 2 * day, "{q}");
+            assert_eq!(last, budget::cycle(now - 45 * day - 1_800_000, now).0, "{q}");
+            assert!(last > now - 18 * day && last < now - 13 * day, "{q}");
             assert_eq!(q["limit_not_reached_last_cycle"], true, "{q}");
             assert_eq!(q["monthly_budget_source"], "at_least");
             assert_eq!(q["monthly_budget_usd"], 40.0);
@@ -1139,8 +1207,10 @@ output = 10.0
             p.set_budget("q", Some(Some(now - 3 * day)), Some(Some(100.0))).unwrap();
             let q = key(&p, "q");
             assert_eq!(q["reset"]["source"], "set");
+            // A month after 3 days ago: 25 to 28 days from now, by month length.
             let next = q["reset"]["next_reset_ms"].as_i64().unwrap();
-            assert!(next > now + 26 * day && next < now + 29 * day, "{q}");
+            assert_eq!(next, budget::cycle(now - 3 * day, now).1, "{q}");
+            assert!(next > now + 24 * day && next < now + 29 * day, "{q}");
             assert_eq!(q["monthly_budget_source"], "set");
             assert_eq!(q["estimated_credit_left_usd"], 100.0);
             assert!(q["reset_guess"]["next_reset_ms"].is_i64(), "the guess is still shown");
@@ -1155,6 +1225,57 @@ output = 10.0
         assert_eq!(q["reset"]["source"], "assumed");
         assert_eq!(q["monthly_budget_source"], "at_least");
         assert!(q["reset_set_ms"].is_null() && q["monthly_budget_set_usd"].is_null());
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabled_keys_serve_no_named_requests_and_unsendable_secrets_are_refused() {
+        let dir = std::env::temp_dir().join(format!("ckr-pool-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (p, store) = pool(&dir);
+        for bad in ["sk-a\nb", "sk-ä", " "] {
+            assert!(p.add_key("bad", bad, None).is_err(), "{bad:?}");
+        }
+        p.add_key("d", " sk-d\n", None).unwrap();
+        assert_eq!(p.get_for_request("d").unwrap().secret, "sk-d", "surrounding whitespace is trimmed");
+        assert!(p.edit_key("d", Some("sk-\u{1}"), None, None).is_err());
+        p.edit_key("d", None, Some(false), None).unwrap();
+        assert_eq!(p.get_for_request("d").unwrap_err(), NotUsable::Disabled);
+        assert_eq!(p.get_for_request("nope").unwrap_err(), NotUsable::Unknown);
+        assert!(p.get("d").is_some(), "an admin check can still use a disabled key");
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spend_counts_against_a_reset_set_by_hand_without_a_guess() {
+        let dir = std::env::temp_dir().join(format!("ckr-pool-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (p, store) = pool(&dir);
+        p.add_key("h", "sk-h", None).unwrap();
+        p.set_budget("h", Some(Some(now_ms() - 3 * 86_400_000)), Some(Some(100.0))).unwrap();
+        assert!(key(&p, "h")["reset_guess"].is_null(), "no refill seen, so nothing is guessed");
+        p.on_insert(&RequestRow {
+            request_id: "r".into(),
+            ts_ms: now_ms(),
+            client: "c".into(),
+            key_name: Some("h".into()),
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            model: Some("claude-haiku-5-5".into()),
+            status: 200,
+            streamed: false,
+            usage: Default::default(),
+            cost_usd: Some(5.0),
+            upstream_request_id: None,
+            batch_item: None,
+            attempts: 1,
+            error: None,
+        });
+        let h = key(&p, "h");
+        assert_eq!(h["spend_this_budget_cycle_usd"], 5.0, "{h}");
+        assert_eq!(h["estimated_credit_left_usd"], 95.0, "{h}");
         store.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
